@@ -74,11 +74,64 @@ def shift_srt(content, offset):
     return ''.join(lines)
 
 
+VTT_TIME = r'(?:[0-9]{2,}:)?[0-5][0-9]:[0-5][0-9]\.[0-9]{3}'
+VTT_CUE = re.compile(rf'({VTT_TIME})([ \t]+-->[ \t]+)({VTT_TIME})([ \t].*)?')
+
+
+def shift_vtt(content, offset):
+    lines = content.splitlines(keepends=True)
+    header = lines[0].lstrip('\ufeff').rstrip('\r\n') if lines else ''
+    if not re.fullmatch(r'WEBVTT(?:[ \t].*)?', header) or '-->' in header:
+        raise ValueError('Invalid WebVTT header')
+    index = 1
+    while index < len(lines) and lines[index].strip():
+        if '-->' in lines[index]:
+            raise ValueError('Expected blank line after header')
+        index += 1
+    previous = -1
+    while index < len(lines):
+        if not lines[index].strip():
+            index += 1
+            continue
+        first = index
+        while index < len(lines) and lines[index].strip():
+            index += 1
+        label = lines[first].strip()
+        if re.match(r'^NOTE(?:[ \t]|$)', label) or label in {'STYLE', 'REGION'}:
+            continue
+        row = first if '-->' in label else first + 1
+        if row + 1 >= index:
+            raise ValueError('Expected cue timing and text')
+        body = lines[row].rstrip('\r\n')
+        match = VTT_CUE.fullmatch(body)
+        if not match or body.count('-->') != 1 or any('-->' in s for s in lines[row+1:index]):
+            raise ValueError(f'Invalid WebVTT cue at line {row+1}')
+
+        def shifted(value):
+            short = value.count(':') == 1
+            full = '00:' + value if short else value
+            ms = parse_timestamp(full.replace('.', ',')) + offset
+            if ms < 0:
+                raise ValueError('Timestamp before zero')
+            text = format_timestamp(ms, len(full.split(':')[0])).replace(',', '.')
+            return ms, text[3:] if short and ms < 3600000 else text
+
+        start, left = shifted(match[1])
+        end, right = shifted(match[3])
+        if start < previous or end <= start:
+            raise ValueError('Invalid WebVTT cue order or duration')
+        previous = start
+        lines[row] = left + match[2] + right + (match[4] or '') + lines[row][len(body):]
+    if previous < 0:
+        raise ValueError('No WebVTT cues')
+    return ''.join(lines)
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser(description='Shift SRT timestamps by a signed number of milliseconds.')
-    parser.add_argument('input', type=Path, help='input SRT file')
+    parser = argparse.ArgumentParser(description='Shift SRT or WebVTT timestamps by a signed number of milliseconds.')
+    parser.add_argument('input', type=Path, help='input SRT or WebVTT file')
     parser.add_argument('offset', type=int, help='signed offset in milliseconds, such as +500 or -1000')
-    parser.add_argument('output', type=Path, help='output SRT file')
+    parser.add_argument('output', type=Path, help='output file in the same format')
     parser.add_argument('--force', action='store_true', help='replace an existing output file (never the input)')
     args = parser.parse_args(argv)
 
@@ -88,7 +141,9 @@ def main(argv=None):
         if args.output.exists() and args.input.samefile(args.output):
             raise ValueError('Output must not be the input file')
         with args.input.open('r', encoding='utf-8', newline='') as source:
-            result = shift_srt(source.read(), args.offset)
+            content = source.read()
+            shift = shift_vtt if content.lstrip('\ufeff').startswith('WEBVTT') else shift_srt
+            result = shift(content, args.offset)
         with args.output.open('w' if args.force else 'x', encoding='utf-8', newline='') as destination:
             destination.write(result)
     except (OSError, UnicodeError, ValueError) as exc:
